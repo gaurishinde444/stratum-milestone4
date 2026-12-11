@@ -14,11 +14,12 @@ for (const envFile of [resolve(serverDir, '.env'), resolve(projectDir, '.env')])
 }
 
 const { authenticate, createProject, databasePath, deleteProject, getMilestoneProgress, getProfile, getProject, getRun, isCancelled, listProjects, login, logout, ownsProfile, register, requestCancel, saveProfile, saveRun, setLatestRun, setLatestRunIfNewest, setMilestoneProgress,
-  saveMentorMessage, saveFacultyMentorMessage, getMentorMessages, saveReport, listReports, listFacultyReports, getReport, listAllProjects, getAnyProject, saveMentorSummary, listFacultyNotes, addFacultyNote, deleteFacultyNote, createPasswordResetToken, discardPasswordResetToken, resetPasswordWithToken,
+  saveMentorMessage, saveFacultyMentorMessage, getMentorMessages, saveReport, listReports, listFacultyReports, getReport, getAnyProject, saveMentorSummary, listFacultyNotes, addFacultyNote, deleteFacultyNote, createPasswordResetToken, discardPasswordResetToken, resetPasswordWithToken,
   assignMentor, assignUnassigned, facultyMembers, getFacultyProfile, saveFacultyProfile, getMentor, setMentor, getProjectWithMentor,
+  assertFacultyProjectAccess, assertFacultyDomainAccess, listProjectsForFaculty, DOMAIN_ACCESS_MESSAGE,
   listDoubtSessions, createDoubtSession, decideDoubtSession, completeDoubtSession, requestDoubtSessionTimeChange, respondToDoubtSessionTimeChange, listDoubtSessionNotifications, markDoubtSessionNotificationRead, markAllDoubtSessionNotificationsRead } = await import('./store.mjs')
 const DOMAINS = ['ai_ml','web','mobile','iot','data','other']
-const facultyProfileSchema = z.object({ specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(60).default(15), department: z.string().trim().min(2, 'Enter your department.').max(80) })
+const facultyProfileSchema = z.object({ name: z.string().trim().min(2).max(50).optional(), specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(60).default(15), department: z.string().trim().min(2, 'Enter your department.').max(80) })
 // Projects created before mentors existed (or while there was no faculty) get one now.
 assignUnassigned()
 const { buildProjectReport } = await import('./report.mjs')
@@ -743,9 +744,12 @@ const server = createServer(async (request, response) => {
         const attempts = insightAttempts.get(user.id) ?? { count: 0, until: 0 }
         if (attempts.until <= Date.now()) { attempts.count = 0; attempts.until = Date.now() + 60000 }
         if (attempts.count >= 10) throw Object.assign(new Error('Too many AI insight requests. Wait a moment and try again.'), { status: 429 })
-        const knownProjects = new Map(listAllProjects().map(view => [view.project.id, view]))
+        const knownProjects = new Map(listProjectsForFaculty(user.id).map(view => [view.project.id, view]))
         for (const item of body.projects) {
-          if (!knownProjects.has(item.id)) throw Object.assign(new Error('One or more projects are unavailable. Reload the dashboard and try again.'), { status: 404 })
+          if (!knownProjects.has(item.id)) {
+            if (getAnyProject(item.id)) throw Object.assign(new Error(DOMAIN_ACCESS_MESSAGE), { status: 403 })
+            throw Object.assign(new Error('One or more projects are unavailable. Reload the dashboard and try again.'), { status: 404 })
+          }
         }
         if (body.projects.length === 0) {
           sendJson(request, response, 200, {
@@ -817,7 +821,7 @@ const server = createServer(async (request, response) => {
           throw error
         }
       }
-      if (request.method==='GET' && url.pathname==='/faculty/projects') { sendJson(request,response,200,listAllProjects()); return }
+      if (request.method==='GET' && url.pathname==='/faculty/projects') { sendJson(request,response,200,listProjectsForFaculty(user.id)); return }
       if (request.method==='GET' && url.pathname==='/faculty/me') { sendJson(request,response,200,getFacultyProfile(user.id)); return }
       if (request.method==='PUT' && url.pathname==='/faculty/me') {
         const raw=await readJson(request)
@@ -836,10 +840,12 @@ const server = createServer(async (request, response) => {
       const mentorMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/mentor$/)
       if (mentorMatch && request.method==='PUT') {
         const body=z.object({ facultyId: z.string().min(1) }).parse(await readJson(request))
-        if(!getAnyProject(mentorMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
+        const detail=getAnyProject(mentorMatch[1])
+        if(!detail) throw Object.assign(new Error('Project not found.'),{status:404})
         const current=getMentor(mentorMatch[1])
         if (current && current.id!==user.id) throw Object.assign(new Error('Only the current mentor can hand over this student.'),{status:403})
         if (!current && body.facultyId!==user.id) throw Object.assign(new Error('Take the student yourself first, then hand them over.'),{status:403})
+        if (!current) assertFacultyDomainAccess(user.id, detail.project.domain)
         if (!facultyMembers().some(member=>member.id===body.facultyId)) throw Object.assign(new Error('Faculty member not found.'),{status:404})
         const mentor=setMentor(mentorMatch[1], body.facultyId, 'manual')
         auditLog('mentor_change', { userId:user.id, projectId:mentorMatch[1], facultyId:body.facultyId })
@@ -847,22 +853,20 @@ const server = createServer(async (request, response) => {
       }
       const facultyProject=url.pathname.match(/^\/faculty\/projects\/([^/]+)$/)
       if (facultyProject && request.method==='GET') {
-        const detail=getAnyProject(facultyProject[1]); if(!detail) throw Object.assign(new Error('Project not found.'),{status:404})
-        sendJson(request,response,200,detail); return
+        sendJson(request,response,200,assertFacultyProjectAccess(user.id,facultyProject[1])); return
       }
       const facultyMessages=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/messages$/)
       if (facultyMessages && request.method==='POST') {
         const body=z.object({text:z.string().trim().min(1).max(4000)}).parse(await readJson(request))
-        if(!getAnyProject(facultyMessages[1])) throw Object.assign(new Error('Project not found.'),{status:404})
-        sendJson(request,response,201,saveFacultyMentorMessage(facultyMessages[1],body.text)); return
+        sendJson(request,response,201,saveFacultyMentorMessage(facultyMessages[1],body.text,user.id)); return
       }
       const facultyReports=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/reports$/)
       if (facultyReports && request.method==='GET') {
-        sendJson(request,response,200,listFacultyReports(facultyReports[1])); return
+        sendJson(request,response,200,listFacultyReports(facultyReports[1],user.id)); return
       }
       const summaryMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/summary$/)
       if (summaryMatch && request.method==='POST') {
-        const detail=getAnyProject(summaryMatch[1]); if(!detail) throw Object.assign(new Error('Project not found.'),{status:404})
+        const detail=assertFacultyProjectAccess(user.id,summaryMatch[1])
         if(!apiKey) throw Object.assign(new Error('AI mentor summaries need LLM_API_KEY on the backend.'),{status:503})
         const { project, run, progress } = detail
         const context={
@@ -899,7 +903,7 @@ const server = createServer(async (request, response) => {
       const notesMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/notes$/)
       if (notesMatch && request.method==='POST') {
         const body=z.object({ text: z.string().trim().min(1).max(1000) }).parse(await readJson(request))
-        if(!getAnyProject(notesMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
+        assertFacultyProjectAccess(user.id,notesMatch[1])
         const attempts=noteAttempts.get(user.id) ?? { count: 0, until: 0 }
         if (attempts.until <= Date.now()) { attempts.count = 0; attempts.until = Date.now() + 60000 }
         if (attempts.count >= 20) throw Object.assign(new Error('Too many notes. Wait a moment.'), { status: 429 })
@@ -911,6 +915,7 @@ const server = createServer(async (request, response) => {
       }
       const noteMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/notes\/([^/]+)$/)
       if (noteMatch && request.method==='DELETE') {
+        assertFacultyProjectAccess(user.id,noteMatch[1])
         if(!deleteFacultyNote(noteMatch[1], noteMatch[2], user.id)) throw Object.assign(new Error('Note not found.'),{status:404})
         response.writeHead(204); response.end(); return
       }

@@ -6,7 +6,11 @@ const progressLabels = {
 }
 
 export function buildProjectReport(kind, project, results, progress) {
-  const updated = new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })
+  const updated = new Date(notification.created_at).toLocaleString("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "medium",
+    timeZone: "Asia/Kolkata"
+})
   const progressByWeek = new Map(progress.map(item => [item.week, item.status]))
   const lines = [
     `# ${project.title}`,

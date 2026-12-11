@@ -31,7 +31,7 @@ export const demoStudentAccounts = (): User[] => readAccounts().filter(account =
 /** Demo faculty accounts with their areas and limit (load is counted by the caller). */
 export const demoFacultyAccounts = (): Omit<FacultyMember, 'load'>[] => readAccounts().filter(account => account.role === 'faculty')
   .map(account => ({ id: account.id, name: account.name, createdAt: account.createdAt, specializations: account.specializations ?? [], capacity: account.capacity ?? DEFAULT_CAPACITY, department: account.department ?? '' }))
-export function saveDemoFacultyProfile(userId: string, profile: FacultyProfile) {
+export function saveDemoFacultyProfile(userId: string, profile: FacultyProfile & { name?: string }) {
   save(ACCOUNTS_KEY, readAccounts().map(account => account.id === userId ? { ...account, ...profile } : account))
 }
 

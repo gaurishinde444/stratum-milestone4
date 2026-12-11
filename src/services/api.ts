@@ -17,7 +17,7 @@ import { ApiError, http, isDemoMode } from './http'
 import { getSession } from './session'
 import { notifyDataChanged } from '../lib/dataEvents'
 import { auth, checkFacultyProfile, demoFacultyAccounts, demoStudentAccounts, saveDemoFacultyProfile } from './auth'
-import { pickMentor } from '../lib/mentorAssignment'
+import { pickMentor, DOMAIN_ACCESS_MESSAGE, facultyDomainEligible } from '../lib/mentorAssignment'
 import { projectHealth } from '../lib/health'
 import { buildLocalMentorSummary, parseCheckIn } from '../lib/mentorSummary'
 
@@ -118,7 +118,7 @@ const demoMentorOf = (projectId: string, assignments = demoAssignments()) => {
 }
 
 /** Every demo student's projects in this browser, shaped like the server's faculty view. */
-function demoFacultyProjects(withDetail: boolean): FacultyProjectView[] {
+function allDemoFacultyProjects(withDetail: boolean): FacultyProjectView[] {
   const assignments = demoAssignments()
   return demoStudentAccounts().flatMap(account => {
     const profile = load<StudentProfile | null>(profileKey(account.id), null)
@@ -141,6 +141,28 @@ function demoFacultyProjects(withDetail: boolean): FacultyProjectView[] {
   }).sort((a, b) => Date.parse(b.project.createdAt) - Date.parse(a.project.createdAt))
 }
 
+/** The signed-in faculty member's currently saved areas (demo store); no areas means no access. */
+const demoCurrentSpecializations = () => {
+  const user = getSession()?.user
+  return user ? demoFacultyAccounts().find(member => member.id === user.id)?.specializations ?? [] : []
+}
+const demoDomainEligible = (domain: unknown) => facultyDomainEligible(demoCurrentSpecializations(), domain)
+/** Demo projects restricted to the signed-in faculty member's specialization domains. */
+function demoFacultyProjects(withDetail: boolean): FacultyProjectView[] {
+  const specializations = demoCurrentSpecializations()
+  return allDemoFacultyProjects(withDetail).filter(view => facultyDomainEligible(specializations, view.project.domain))
+}
+const demoProjectDomain = (projectId: string) => allDemoFacultyProjects(false).find(view => view.project.id === projectId)?.project.domain
+function assertDemoFacultyProject(projectId: string): FacultyProjectView {
+  const view = allDemoFacultyProjects(false).find(item => item.project.id === projectId)
+  if (!view) throw new ApiError('Project not found.', 404)
+  if (!demoDomainEligible(view.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
+  return view
+}
+function assertDemoFacultySessionDomain(projectId: string) {
+  if (!demoDomainEligible(demoProjectDomain(projectId))) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
+}
+
 export const api = {
   // ── Faculty monitoring (read-only) ──
 
@@ -156,7 +178,11 @@ export const api = {
     const stored = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
     const all = stored.map(item => item.facultyDecision === 'pending' ? { ...item, facultyDecision: 'accepted' as const, status: item.studentDecision === 'accepted' ? 'accepted' as const : item.studentDecision === 'rejected' ? 'rejected' as const : item.status === 'completed' ? 'completed' as const : 'pending' as const } : item)
     if (all.some((item, index) => item !== stored[index])) save(DEMO_DOUBT_SESSIONS, all)
-    if (session.user.role === 'faculty') return all.filter(item => item.facultyId === session.user.id)
+    if (session.user.role === 'faculty') {
+      const domains = new Map(allDemoFacultyProjects(false).map(view => [view.project.id, view.project.domain]))
+      const specializations = demoCurrentSpecializations()
+      return all.filter(item => item.facultyId === session.user.id && facultyDomainEligible(specializations, domains.get(item.projectId)))
+    }
     const profile = api.getProfile()
     return all.filter(item => item.studentId === profile?.id)
   },
@@ -170,7 +196,9 @@ export const api = {
       if (!profile) throw new ApiError('Create your student profile before viewing notifications.', 404)
       return http<DoubtSessionNotification[]>(`/students/${profile.id}/doubt-notifications`)
     }
-    return load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, []).filter(item => item.recipientId === session.user.id)
+    const domains = new Map(allDemoFacultyProjects(false).map(view => [view.project.id, view.project.domain]))
+    const specializations = demoCurrentSpecializations()
+    return load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, []).filter(item => item.recipientId === session.user.id && (session.user.role !== 'faculty' || facultyDomainEligible(specializations, domains.get(item.projectId))))
   },
 
   async markDoubtSessionNotificationRead(id: string): Promise<void> {
@@ -183,6 +211,10 @@ export const api = {
       return http<void>(`/students/${profile.id}/doubt-notifications/${encodeURIComponent(id)}/read`, { method: 'PUT' })
     }
     const items = load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, [])
+    if (session.user.role === 'faculty') {
+      const notice = items.find(item => item.id === id && item.recipientId === session.user.id)
+      if (notice && !demoDomainEligible(demoProjectDomain(notice.projectId))) throw new ApiError('Notification not found.', 404)
+    }
     save(DEMO_DOUBT_NOTIFICATIONS, items.map(item => item.id === id && item.recipientId === session.user.id ? { ...item, readAt: new Date().toISOString() } : item))
     notifyDataChanged()
   },
@@ -198,16 +230,19 @@ export const api = {
     }
     const now = new Date().toISOString()
     const items = load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, [])
-    save(DEMO_DOUBT_NOTIFICATIONS, items.map(item => item.recipientId === session.user.id ? { ...item, readAt: item.readAt ?? now } : item))
+    save(DEMO_DOUBT_NOTIFICATIONS, items.map(item => item.recipientId === session.user.id && (session.user.role !== 'faculty' || demoDomainEligible(demoProjectDomain(item.projectId))) ? { ...item, readAt: item.readAt ?? now } : item))
     notifyDataChanged()
   },
 
   async createDoubtSession(projectId: string, topic: string, scheduledAt: string): Promise<DoubtSession> {
     const faculty = requireFaculty()
     if (!isDemoMode) return http<DoubtSession>('/faculty/doubt-sessions', { method: 'POST', body: JSON.stringify({ projectId, topic, scheduledAt }) })
-    const row = demoFacultyProjects(false).find(item => item.project.id === projectId && item.mentor?.id === faculty.id)
+    const row = allDemoFacultyProjects(false).find(item => item.project.id === projectId)
     if (!row) throw new ApiError('Project not found for this faculty account.', 404)
+    if (!demoDomainEligible(row.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
+    if (row.mentor && row.mentor.id !== faculty.id) throw new ApiError('Only the assigned faculty member can schedule a doubt session.', 403)
     const stamp = new Date().toISOString()
+    if (!row.mentor) save(ASSIGNMENTS_KEY, { ...demoAssignments(), [projectId]: { facultyId: faculty.id, method: 'manual', assignedAt: stamp } })
     const item: DoubtSession = { id: newId('doubt'), projectId, studentId: row.student.id, studentName: row.student.name, projectTitle: row.project.title, topic, scheduledAt, requestedAt: stamp, status: 'pending', studentDecision: 'pending', facultyDecision: 'accepted', facultyId: faculty.id, facultyName: faculty.name, updatedAt: stamp, changeRequestStatus: 'none' }
     save(DEMO_DOUBT_SESSIONS, [item, ...load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])])
     saveDemoDoubtNotifications(item, faculty.name, 'scheduled', `${faculty.name} scheduled a doubt session for ${row.project.title}: ${topic}.`)
@@ -230,6 +265,7 @@ export const api = {
     const studentSide = session.user.role === 'student' && current.studentId === api.getProfile()?.id
     const facultySide = session.user.role === 'faculty' && current.facultyId === session.user.id
     if (!studentSide && !facultySide) throw new ApiError('You cannot respond to this doubt session.', 403)
+    if (facultySide) assertDemoFacultySessionDomain(current.projectId)
     const field = studentSide ? 'studentDecision' : 'facultyDecision'
     if (current[field] !== 'pending') throw new ApiError('Your response has already been recorded.', 409)
     const updated = { ...current, [field]: decision, updatedAt: new Date().toISOString(), ...(decision === 'rejected' ? { requestedScheduledAt: undefined, changeRequestStatus: 'none' as const } : {}) }
@@ -246,6 +282,7 @@ export const api = {
     const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
     const current = all.find(item => item.id === id)
     if (!current || current.facultyId !== faculty.id) throw new ApiError('Doubt session not found.', 404)
+    assertDemoFacultySessionDomain(current.projectId)
     if (current.studentDecision !== 'accepted' || current.facultyDecision !== 'accepted') throw new ApiError('Both participants must accept before completing the session.', 409)
     if (current.changeRequestStatus === 'pending') throw new ApiError('Resolve the pending time change request before completing this session.', 409)
     const updated = { ...current, status: 'completed' as const, updatedAt: new Date().toISOString() }
@@ -281,6 +318,7 @@ export const api = {
     const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
     const current = all.find(item => item.id === id)
     if (!current || current.facultyId !== faculty.id) throw new ApiError('Doubt session not found.', 404)
+    assertDemoFacultySessionDomain(current.projectId)
     if (current.changeRequestStatus !== 'pending' || !current.requestedScheduledAt) throw new ApiError('There is no pending time change request.', 409)
     const updated: DoubtSession = { ...current, scheduledAt: decision === 'accepted' ? current.requestedScheduledAt : current.scheduledAt, requestedScheduledAt: undefined, changeRequestStatus: 'none', updatedAt: new Date().toISOString() }
     save(DEMO_DOUBT_SESSIONS, all.map(item => item.id === id ? updated : item))
@@ -317,7 +355,12 @@ export const api = {
 
   async getFacultyProject(projectId: string): Promise<FacultyProjectView | null> {
     requireFaculty()
-    if (isDemoMode) return demoFacultyProjects(true).find(view => view.project.id === projectId) ?? null
+    if (isDemoMode) {
+      const view = allDemoFacultyProjects(true).find(item => item.project.id === projectId)
+      if (!view) return null
+      if (!demoDomainEligible(view.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
+      return view
+    }
     return http<FacultyProjectView>(`/faculty/projects/${encodeURIComponent(projectId)}`).catch(e => { if (e instanceof ApiError && e.status === 404) return null; throw e })
   },
 
@@ -329,6 +372,7 @@ export const api = {
     requireFaculty()
     const local = () => buildLocalMentorSummary(view.project.id, projectHealth({ project: view.project, run: view.run, progress: view.progress, lastMessageAt: view.lastMessageAt }), view.recentMessages ?? view.checkIns ?? [])
     if (isDemoMode) {
+      if (!demoDomainEligible(view.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
       const summary = local()
       const saved = load<MentorSummary | null>(summaryKey(view.project.id), null)
       const content = (item: MentorSummary) => JSON.stringify([item.summary, item.completed, item.blockers, item.nextSteps, item.attention, item.attentionReason])
@@ -353,19 +397,23 @@ export const api = {
   },
 
   /** Faculty: change your areas and limit. Projects without a mentor are assigned again. */
-  async updateFacultyMe(profile: FacultyProfile): Promise<FacultyMember> {
+  async updateFacultyMe(profile: FacultyProfile & { name?: string }): Promise<FacultyMember> {
     const faculty = requireFaculty()
     const sent = (profile.department ?? '').trim()
+    const name = (profile.name ?? '').trim()
     if (!isDemoMode) {
       // The server checks the department (it may already be locked); here only the areas and the limit are checked.
-      const checked = checkFacultyProfile({ ...profile, department: sent || 'Unchanged' })
-      return http<FacultyMember>('/faculty/me', { method: 'PUT', body: JSON.stringify({ ...checked, department: sent }) })
+      const checked = checkFacultyProfile({ specializations: profile.specializations, capacity: profile.capacity, department: sent || 'Unchanged' })
+      const saved = await http<FacultyMember>('/faculty/me', { method: 'PUT', body: JSON.stringify({ ...checked, department: sent, ...(name ? { name } : {}) }) })
+      if (name) await auth.updateAccount(faculty.id, { name: saved.name }).catch(() => undefined)
+      return saved
     }
     // The department is set once (at sign-up) and then locked. Older accounts without one may set it now.
     const locked = (demoFacultyAccounts().find(member => member.id === faculty.id)?.department ?? '').trim()
     if (locked && sent && sent.toLowerCase() !== locked.toLowerCase()) throw new ApiError('The department is set at sign-up and cannot be changed.', 409)
-    const checked = checkFacultyProfile({ ...profile, department: locked || sent })
-    saveDemoFacultyProfile(faculty.id, checked)
+    const checked = checkFacultyProfile({ specializations: profile.specializations, capacity: profile.capacity, department: locked || sent })
+    saveDemoFacultyProfile(faculty.id, { ...checked, ...(name ? { name } : {}) })
+    if (name) await auth.updateAccount(faculty.id, { name }).catch(() => undefined)
     return demoMembers(demoAssignments()).find(member => member.id === faculty.id)!
   },
 
@@ -381,10 +429,12 @@ export const api = {
     const faculty = requireFaculty()
     if (!isDemoMode) return http<{ id: string; name: string }>(`/faculty/projects/${encodeURIComponent(projectId)}/mentor`, { method: 'PUT', body: JSON.stringify({ facultyId }) })
     const assignments = demoAssignments()
-    if (!demoFacultyProjects(false).some(view => view.project.id === projectId)) throw new ApiError('Project not found.', 404)
+    const view = allDemoFacultyProjects(false).find(item => item.project.id === projectId)
+    if (!view) throw new ApiError('Project not found.', 404)
     const current = assignments[projectId]?.facultyId
     if (current && current !== faculty.id) throw new ApiError('Only the current mentor can hand over this student.', 403)
     if (!current && facultyId !== faculty.id) throw new ApiError('Take the student yourself first, then hand them over.', 403)
+    if (!current && !demoDomainEligible(view.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
     const target = demoFacultyAccounts().find(member => member.id === facultyId)
     if (!target) throw new ApiError('Faculty member not found.', 404)
     save(ASSIGNMENTS_KEY, { ...assignments, [projectId]: { facultyId, method: 'manual', assignedAt: new Date().toISOString() } })
@@ -398,7 +448,7 @@ export const api = {
     if (!clean) throw new ApiError('Write some feedback first.', 400)
     if (clean.length > 1000) throw new ApiError('Feedback can be at most 1000 characters.', 400)
     if (!isDemoMode) return http<FacultyNote>(`/faculty/projects/${encodeURIComponent(projectId)}/notes`, { method: 'POST', body: JSON.stringify({ text: clean }) })
-    if (!demoFacultyProjects(false).some(view => view.project.id === projectId)) throw new ApiError('Project not found.', 404)
+    assertDemoFacultyProject(projectId)
     const note: FacultyNote = { id: newId('note'), projectId, authorId: faculty.id, authorName: faculty.name, text: clean, createdAt: new Date().toISOString() }
     save(notesKey(projectId), [note, ...readNotes(projectId)])
     return note
@@ -408,6 +458,8 @@ export const api = {
   async deleteFacultyNote(projectId: string, noteId: string): Promise<void> {
     const faculty = requireFaculty()
     if (!isDemoMode) { await http<void>(`/faculty/projects/${encodeURIComponent(projectId)}/notes/${encodeURIComponent(noteId)}`, { method: 'DELETE' }); return }
+    const view = allDemoFacultyProjects(false).find(item => item.project.id === projectId)
+    if (view && !demoDomainEligible(view.project.domain)) throw new ApiError(DOMAIN_ACCESS_MESSAGE, 403)
     const notes = readNotes(projectId)
     if (!notes.some(note => note.id === noteId && note.authorId === faculty.id)) throw new ApiError('Note not found.', 404)
     save(notesKey(projectId), notes.filter(note => note.id !== noteId))
@@ -421,7 +473,7 @@ export const api = {
     if (!isDemoMode) {
       return http<MentorMessage>(`/faculty/projects/${encodeURIComponent(projectId)}/messages`, { method: 'POST', body: JSON.stringify({ text: clean }) })
     }
-    if (!demoFacultyProjects(false).some(view => view.project.id === projectId)) throw new ApiError('Project not found.', 404)
+    assertDemoFacultyProject(projectId)
     const message: MentorMessage = { id: newId('msg'), projectId, role: 'mentor', text: clean, createdAt: new Date().toISOString() }
     save(`mentor:${projectId}`, [...load<MentorMessage[]>(`mentor:${projectId}`, []), message])
     notifyDataChanged()
@@ -432,7 +484,7 @@ export const api = {
   /** Faculty: read the reports submitted for a project. */
   async listFacultyReports(projectId: string): Promise<ProjectReport[]> {
     requireFaculty()
-    if (isDemoMode) return load<ProjectReport[]>(`reports:${projectId}`, [])
+    if (isDemoMode) { assertDemoFacultyProject(projectId); return load<ProjectReport[]>(`reports:${projectId}`, []) }
     return http<ProjectReport[]>(`/faculty/projects/${encodeURIComponent(projectId)}/reports`)
   },
 

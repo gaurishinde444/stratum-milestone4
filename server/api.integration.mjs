@@ -630,7 +630,7 @@ test('each project gets one faculty mentor by specialization and equal load, and
   const mentorOf=async id=>(await (await request(`/faculty/projects/${id}`,{token:iot.token})).json()).mentor
   assert.equal((await mentorOf(first.project.id)).name,'Dr IoT','the matching specialization comes first')
   assert.notEqual((await mentorOf(second.project.id)).name,'Dr IoT','a full mentor gets no more projects')
-  assert.equal((await mentorOf(third.project.id)).name,'Dr Mobile')
+  assert.equal((await (await request(`/faculty/projects/${third.project.id}`,{token:mobile.token})).json()).mentor.name,'Dr Mobile')
   assert.equal((await (await request(`/projects/${first.project.id}`,{token:first.student.token})).json()).mentorName,'Dr IoT')
 
   const me=await (await request('/faculty/me',{token:mobile.token})).json()
@@ -686,6 +686,60 @@ test('a project goes to a teacher from the same department as the student first'
   const kept=await (await request('/faculty/me',{method:'PUT',token:cse.token,body:{specializations:['web'],capacity:5}})).json()
   assert.equal(kept.department,'Computer Science and Engineering')
   assert.equal(kept.capacity,5)
+})
+
+test('domain authorization limits faculty visibility and sessions, and profile updates flip both',async()=>{
+  const department='Domain Authorization Department'
+  const ai=await createStudentProject('domain-ai@example.test','Domain AI project','ai_ml',department)
+  const web=await createStudentProject('domain-web@example.test','Domain Web project','web',department)
+  const faculty=await (await request('/auth/register',{method:'POST',body:{name:'Dr Domain',email:'domain-faculty@example.test',password:'SecurePass123',role:'faculty',facultyCode:FACULTY_CODE,department,specializations:['ai_ml'],capacity:15}})).json()
+  const listedIds=async(token)=>(await (await request('/faculty/projects',{token})).json()).map(view=>view.project.id)
+  const future=new Date(Date.now()+3600000).toISOString()
+  const domainMessage=/outside your registered specialization/
+
+  let listed=await listedIds(faculty.token)
+  assert.ok(listed.includes(ai.project.id),'the AI/ML student is visible to the AI/ML faculty member')
+  assert.ok(!listed.includes(web.project.id),'the Web student is hidden from the AI/ML faculty member')
+  const blockedDetail=await request(`/faculty/projects/${web.project.id}`,{token:faculty.token})
+  assert.equal(blockedDetail.status,403)
+  assert.match(await blockedDetail.text(),domainMessage)
+  const blockedSession=await request('/faculty/doubt-sessions',{method:'POST',token:faculty.token,body:{projectId:web.project.id,topic:'Help',scheduledAt:future}})
+  assert.equal(blockedSession.status,403)
+  assert.match(await blockedSession.text(),domainMessage)
+  assert.equal((await request(`/faculty/projects/${web.project.id}/notes`,{method:'POST',token:faculty.token,body:{text:'Hello'}})).status,403)
+  assert.equal((await request(`/faculty/projects/${web.project.id}/messages`,{method:'POST',token:faculty.token,body:{text:'Hello student'}})).status,403)
+  assert.equal((await request(`/faculty/projects/${web.project.id}/reports`,{token:faculty.token})).status,403)
+  const blockedInsight=await request('/faculty/insights',{method:'POST',token:faculty.token,body:{question:'Status?',projects:[{id:web.project.id,health:{score:50,status:'needs-attention',currentWeek:1,overdueWeeks:0,daysSinceActivity:null,reasons:[],milestonePercent:0,milestonesDone:0,milestonesTotal:0}}]}})
+  assert.equal(blockedInsight.status,403)
+  assert.match(await blockedInsight.text(),domainMessage)
+
+  const created=await request('/faculty/doubt-sessions',{method:'POST',token:faculty.token,body:{projectId:ai.project.id,topic:'Help',scheduledAt:future}})
+  assert.equal(created.status,201)
+  const session=await created.json()
+  assert.equal((await request(`/students/${ai.profile.id}/doubt-sessions/${session.id}/decision`,{method:'PUT',token:ai.student.token,body:{decision:'accepted'}})).status,200)
+  assert.equal((await request(`/faculty/projects/${ai.project.id}/notes`,{method:'POST',token:faculty.token,body:{text:'Good progress'}})).status,201)
+
+  const updated=await (await request('/faculty/me',{method:'PUT',token:faculty.token,body:{name:'Dr Domain Web',specializations:['web'],capacity:15}})).json()
+  assert.equal(updated.name,'Dr Domain Web')
+  assert.deepEqual(updated.specializations,['web'])
+  const relogin=await (await request('/auth/login',{method:'POST',body:{email:'domain-faculty@example.test',password:'SecurePass123'}})).json()
+  const me=await (await request('/faculty/me',{token:relogin.token})).json()
+  assert.equal(me.name,'Dr Domain Web')
+  assert.deepEqual(me.specializations,['web'])
+
+  listed=await listedIds(faculty.token)
+  assert.ok(listed.includes(web.project.id),'the Web student becomes visible after the specialization change')
+  assert.ok(!listed.includes(ai.project.id),'the AI/ML student is no longer visible after the change')
+  assert.equal((await request('/faculty/doubt-sessions',{method:'POST',token:faculty.token,body:{projectId:ai.project.id,topic:'Help',scheduledAt:future}})).status,403)
+  assert.equal((await request('/faculty/doubt-sessions',{method:'POST',token:faculty.token,body:{projectId:web.project.id,topic:'Help',scheduledAt:future}})).status,201)
+  assert.equal((await request(`/faculty/doubt-sessions/${session.id}/complete`,{method:'POST',token:faculty.token})).status,403,'an out-of-domain session cannot be completed')
+
+  const both=await (await request('/faculty/me',{method:'PUT',token:faculty.token,body:{specializations:['ai_ml','web'],capacity:15}})).json()
+  assert.deepEqual(both.specializations,['ai_ml','web'])
+  listed=await listedIds(faculty.token)
+  assert.ok(listed.includes(ai.project.id)&&listed.includes(web.project.id),'both domains are visible with two specializations')
+  assert.equal((await request(`/faculty/doubt-sessions/${session.id}/complete`,{method:'POST',token:faculty.token})).status,200)
+  assert.equal((await request(`/faculty/projects/${ai.project.id}/reports`,{token:faculty.token})).status,200)
 })
 
 test('a backend without an LLM key supports labelled built-in analysis, workspace and mentor replies',async()=>{

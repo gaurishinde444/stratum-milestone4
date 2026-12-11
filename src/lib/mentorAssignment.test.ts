@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pickMentor, type MentorCandidate } from './mentorAssignment'
+import { facultyDomainEligible, normalizeDomain, pickMentor, type MentorCandidate } from './mentorAssignment'
 import type { ProjectDomain } from '../types/models'
 
 const CSE = 'Computer Science and Engineering'
@@ -50,5 +50,35 @@ describe('pickMentor', () => {
     const list = [faculty('a', ['web'], 0, 40), faculty('b', ['web'], 0, 40)]
     for (let i = 0; i < 60; i++) pickMentor(list, 'web', CSE)!.load += 1
     expect(list.map(item => item.load)).toEqual([30, 30])
+  })
+})
+
+describe('facultyDomainEligible', () => {
+  it('matches any one specialization, and denies every other domain', () => {
+    expect(facultyDomainEligible(['ai_ml'], 'ai_ml')).toBe(true)
+    expect(facultyDomainEligible(['ai_ml'], 'web')).toBe(false)
+    expect(facultyDomainEligible(['web'], 'ai_ml')).toBe(false)
+    expect(facultyDomainEligible(['ai_ml', 'web'], 'ai_ml')).toBe(true)
+    expect(facultyDomainEligible(['ai_ml', 'web'], 'web')).toBe(true)
+    expect(facultyDomainEligible(['ai_ml', 'web'], 'iot')).toBe(false)
+  })
+
+  it('gives no access without specializations or with a missing domain', () => {
+    expect(facultyDomainEligible([], 'ai_ml')).toBe(false)
+    expect(facultyDomainEligible(undefined, 'ai_ml')).toBe(false)
+    expect(facultyDomainEligible(['ai_ml'], '')).toBe(false)
+    expect(facultyDomainEligible(['ai_ml'], undefined)).toBe(false)
+    expect(facultyDomainEligible(['ai_ml'], null)).toBe(false)
+  })
+
+  it('normalizes case, spacing, separators and common labels before comparing', () => {
+    expect(normalizeDomain(' AI / ML ')).toBe('ai_ml')
+    expect(normalizeDomain('Web Application')).toBe('web')
+    expect(normalizeDomain('full-stack')).toBe('web')
+    expect(normalizeDomain('Internet of Things')).toBe('iot')
+    expect(normalizeDomain(undefined)).toBe('')
+    expect(facultyDomainEligible(['ai_ml'], 'AI/ML')).toBe(true)
+    expect(facultyDomainEligible(['web'], ' Web Application ')).toBe(true)
+    expect(facultyDomainEligible(['AI_ML'], 'web')).toBe(false)
   })
 })

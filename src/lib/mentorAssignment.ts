@@ -13,6 +13,33 @@ export const DEFAULT_CAPACITY = 15
 export const MAX_SPECIALIZATIONS = 3
 export const specializationLabel = (id: ProjectDomain) => SPECIALIZATIONS.find(item => item.id === id)?.label ?? id
 
+export const DOMAIN_ACCESS_MESSAGE = 'This student belongs to a domain outside your registered specialization. You can only conduct sessions for students within your assigned domains.'
+
+const DOMAIN_ALIASES: Record<string, string> = {
+  ai_ml: 'ai_ml', aiml: 'ai_ml', ai: 'ai_ml', ml: 'ai_ml',
+  artificial_intelligence: 'ai_ml', machine_learning: 'ai_ml', deep_learning: 'ai_ml',
+  web: 'web', web_application: 'web', web_applications: 'web', web_app: 'web', web_apps: 'web',
+  full_stack: 'web', fullstack: 'web', frontend: 'web', front_end: 'web', backend: 'web', back_end: 'web',
+  mobile: 'mobile', mobile_application: 'mobile', mobile_applications: 'mobile', mobile_app: 'mobile', android: 'mobile', ios: 'mobile',
+  iot: 'iot', internet_of_things: 'iot',
+  data: 'data', data_science: 'data', datascience: 'data', data_analytics: 'data', analytics: 'data',
+  other: 'other',
+}
+
+/** Canonical domain code for a stored or free-text domain value; '' when missing. Mirrors server/store.mjs. */
+export function normalizeDomain(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.trim().toLowerCase().replace(/[\s/-]+/g, '_')
+  return DOMAIN_ALIASES[cleaned] ?? cleaned
+}
+
+/** True when the project domain matches any one of the faculty member's specializations. No areas means no access. */
+export function facultyDomainEligible(specializations: readonly string[] | undefined | null, domain: unknown): boolean {
+  if (!specializations?.length) return false
+  const target = normalizeDomain(domain)
+  return target !== '' && specializations.some(specialization => normalizeDomain(specialization) === target)
+}
+
 export interface MentorCandidate { id: string; createdAt: string; specializations: ProjectDomain[]; capacity: number; load: number; department?: string }
 
 /** Department names are compared without case or extra spaces. Empty names never match. */

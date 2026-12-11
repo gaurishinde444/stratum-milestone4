@@ -229,8 +229,9 @@ export function saveMentorMessage(user, projectId, role, text) {
   return message
 }
 
-export function saveFacultyMentorMessage(projectId, text) {
-  if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
+export function saveFacultyMentorMessage(projectId, text, facultyId) {
+  if (facultyId) assertFacultyProjectAccess(facultyId, projectId)
+  else if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
   const message = { id: id('msg'), projectId, role: 'mentor', text, createdAt: now() }
   db.prepare('INSERT INTO mentor_messages(id, project_id, role, text, created_at) VALUES(?, ?, ?, ?, ?)')
     .run(message.id, message.projectId, message.role, message.text, message.createdAt)
@@ -260,8 +261,9 @@ export function listReports(user, projectId) {
     .all(projectId)
 }
 
-export function listFacultyReports(projectId) {
-  if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
+export function listFacultyReports(projectId, facultyId) {
+  if (facultyId) assertFacultyProjectAccess(facultyId, projectId)
+  else if (!db.prepare('SELECT id FROM projects WHERE id=?').get(projectId)) throw Object.assign(new Error('Project not found.'), { status: 404 })
   return db.prepare('SELECT id, project_id AS projectId, kind, content, created_at AS createdAt FROM reports WHERE project_id = ? ORDER BY created_at DESC')
     .all(projectId)
 }
@@ -273,6 +275,60 @@ export function getReport(user, reportId) {
     JOIN profiles s ON s.id = p.student_id
     WHERE r.id = ? AND s.user_id = ?`).get(reportId, user.id)
   return row ?? null
+}
+
+// ── Domain authorization: a faculty member may only access students whose project
+// domain matches at least one of their registered specializations. The faculty
+// identity and specializations always come from the database (the authenticated
+// user id), never from client-supplied values. No specializations means no access. ──
+export const PROJECT_DOMAINS = ['ai_ml', 'web', 'mobile', 'iot', 'data', 'other']
+export const DOMAIN_ACCESS_MESSAGE = 'This student belongs to a domain outside your registered specialization. You can only conduct sessions for students within your assigned domains.'
+const DOMAIN_ALIASES = {
+  ai_ml: 'ai_ml', aiml: 'ai_ml', ai: 'ai_ml', ml: 'ai_ml',
+  artificial_intelligence: 'ai_ml', machine_learning: 'ai_ml', deep_learning: 'ai_ml',
+  web: 'web', web_application: 'web', web_applications: 'web', web_app: 'web', web_apps: 'web',
+  full_stack: 'web', fullstack: 'web', frontend: 'web', front_end: 'web', backend: 'web', back_end: 'web',
+  mobile: 'mobile', mobile_application: 'mobile', mobile_applications: 'mobile', mobile_app: 'mobile', android: 'mobile', ios: 'mobile',
+  iot: 'iot', internet_of_things: 'iot',
+  data: 'data', data_science: 'data', datascience: 'data', data_analytics: 'data', analytics: 'data',
+  other: 'other',
+}
+/** Canonical domain code for a stored/free-text domain value; '' for missing or non-text values. */
+export function normalizeDomain(value) {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.trim().toLowerCase().replace(/[\s/-]+/g, '_')
+  return DOMAIN_ALIASES[cleaned] ?? cleaned
+}
+/** Canonical, de-duplicated specializations; invalid entries are dropped, never widened. */
+export function normalizeSpecializations(values) {
+  if (!Array.isArray(values)) return []
+  return [...new Set(values.map(normalizeDomain).filter(domain => PROJECT_DOMAINS.includes(domain)))]
+}
+function parseSpecializations(raw) {
+  try { return normalizeSpecializations(JSON.parse(raw ?? '[]')) }
+  catch { return [] }
+}
+/** The faculty member's currently saved specializations, read fresh from the database. */
+export function facultySpecializationSet(facultyId) {
+  const row = db.prepare('SELECT specializations FROM faculty_profiles WHERE user_id=?').get(facultyId)
+  return new Set(row ? parseSpecializations(row.specializations) : [])
+}
+export function canFacultyAccessDomain(facultyId, domain) {
+  const specializations = facultySpecializationSet(facultyId)
+  return specializations.size > 0 && specializations.has(normalizeDomain(domain))
+}
+export function assertFacultyDomainAccess(facultyId, domain) {
+  if (!canFacultyAccessDomain(facultyId, domain)) throw Object.assign(new Error(DOMAIN_ACCESS_MESSAGE), { status: 403 })
+}
+/** Loads a project detail only when it exists and its domain is within the faculty member's specializations. */
+export function assertFacultyProjectAccess(facultyId, projectId) {
+  const detail = getAnyProject(projectId)
+  if (!detail) throw Object.assign(new Error('Project not found.'), { status: 404 })
+  assertFacultyDomainAccess(facultyId, detail.project.domain)
+  return detail
+}
+function domainMatchesSpecs(specializations, domain) {
+  return specializations.size > 0 && specializations.has(normalizeDomain(domain))
 }
 
 // ── Faculty monitoring: read-only views across every student. Callers must check the faculty role first. ──
@@ -302,6 +358,15 @@ const FACULTY_PROJECTS = `SELECT p.data, s.data AS profile, u.name, u.email FROM
 
 export function listAllProjects() {
   return db.prepare(`${FACULTY_PROJECTS} ORDER BY p.created_at DESC`).all().map(facultyProjectRow)
+}
+
+/** Every project whose domain matches one of this faculty member's saved specializations (any one match is enough). */
+export function listProjectsForFaculty(facultyId) {
+  const specializations = facultySpecializationSet(facultyId)
+  if (!specializations.size) return []
+  return db.prepare(`${FACULTY_PROJECTS} ORDER BY p.created_at DESC`).all()
+    .filter(row => domainMatchesSpecs(specializations, JSON.parse(row.data).domain))
+    .map(facultyProjectRow)
 }
 
 export function getAnyProject(projectId) {
@@ -349,16 +414,19 @@ export function facultyMembers() {
   return db.prepare(`SELECT u.id, u.name, u.created_at AS createdAt, COALESCE(f.specializations,'[]') AS specializations, COALESCE(f.capacity,${DEFAULT_CAPACITY}) AS capacity, COALESCE(f.department,'') AS department,
     (SELECT COUNT(*) FROM project_mentors m WHERE m.faculty_id=u.id) AS load
     FROM users u LEFT JOIN faculty_profiles f ON f.user_id=u.id WHERE u.role='faculty' ORDER BY u.created_at`).all()
-    .map(row => ({ id: row.id, name: row.name, createdAt: row.createdAt, specializations: JSON.parse(row.specializations), capacity: Number(row.capacity), department: row.department, load: Number(row.load) }))
+    .map(row => ({ id: row.id, name: row.name, createdAt: row.createdAt, specializations: parseSpecializations(row.specializations), capacity: Number(row.capacity), department: row.department, load: Number(row.load) }))
 }
 
 export function getFacultyProfile(userId) {
   return facultyMembers().find(member => member.id === userId) ?? null
 }
 
-export function saveFacultyProfile(userId, { specializations, capacity = DEFAULT_CAPACITY, department = '' }) {
+export function saveFacultyProfile(userId, { specializations, capacity = DEFAULT_CAPACITY, department = '', name }) {
+  const saved = normalizeSpecializations(specializations)
   db.prepare('INSERT INTO faculty_profiles(user_id,specializations,capacity,department) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET specializations=excluded.specializations,capacity=excluded.capacity,department=excluded.department')
-    .run(userId, JSON.stringify(specializations), capacity, department)
+    .run(userId, JSON.stringify(saved), capacity, department)
+  const cleanName = typeof name === 'string' ? name.trim() : ''
+  if (cleanName) db.prepare('UPDATE users SET name=? WHERE id=?').run(cleanName, userId)
   return getFacultyProfile(userId)
 }
 
@@ -389,15 +457,21 @@ const doubtSessionRow = (row) => {
 const DOUBT_SESSION_QUERY = `SELECT d.id,d.project_id AS projectId,d.faculty_id AS facultyId,d.topic,d.scheduled_at AS scheduledAt,d.student_decision AS studentDecision,d.faculty_decision AS facultyDecision,d.completed_at AS completedAt,d.requested_scheduled_at AS requestedScheduledAt,d.change_request_status AS changeRequestStatus,d.created_at AS createdAt,d.updated_at AS updatedAt,p.student_id AS studentId,p.data AS projectData,s.data AS profileData,u.name AS studentName,fu.name AS facultyName FROM doubt_sessions d JOIN projects p ON p.id=d.project_id JOIN profiles s ON s.id=p.student_id JOIN users u ON u.id=s.user_id JOIN users fu ON fu.id=d.faculty_id`
 export function listDoubtSessions(user) {
   const where = user.role === 'faculty' ? 'WHERE d.faculty_id=?' : 'WHERE s.user_id=?'
-  return db.prepare(`${DOUBT_SESSION_QUERY} ${where} ORDER BY d.scheduled_at DESC`).all(user.id).map(doubtSessionRow)
+  const rows = db.prepare(`${DOUBT_SESSION_QUERY} ${where} ORDER BY d.scheduled_at DESC`).all(user.id)
+  if (user.role !== 'faculty') return rows.map(doubtSessionRow)
+  const specializations = facultySpecializationSet(user.id)
+  return rows.filter(row => domainMatchesSpecs(specializations, JSON.parse(row.projectData).domain)).map(doubtSessionRow)
 }
 export function createDoubtSession(faculty, projectId, topic, scheduledAt) {
   const row = db.prepare('SELECT p.id,p.student_id FROM projects p WHERE p.id=?').get(projectId)
   if (!row) throw Object.assign(new Error('Project not found.'), { status: 404 })
-  if (getMentor(projectId)?.id !== faculty.id) throw Object.assign(new Error('Only the assigned faculty member can schedule a doubt session.'), { status: 403 })
+  const project = JSON.parse(db.prepare('SELECT data FROM projects WHERE id=?').get(projectId).data)
+  assertFacultyDomainAccess(faculty.id, project.domain)
+  const mentor = getMentor(projectId)
+  if (mentor && mentor.id !== faculty.id) throw Object.assign(new Error('Only the assigned faculty member can schedule a doubt session.'), { status: 403 })
+  if (!mentor) setMentor(projectId, faculty.id, 'manual')
   const stamp = now(), sessionId = id('doubt')
   db.prepare("INSERT INTO doubt_sessions(id,project_id,faculty_id,topic,scheduled_at,faculty_decision,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?)").run(sessionId, projectId, faculty.id, topic, scheduledAt, stamp, stamp)
-  const project = JSON.parse(db.prepare('SELECT data FROM projects WHERE id=?').get(projectId).data)
   addDoubtSessionNotification(sessionId, faculty, 'scheduled', `${faculty.name} scheduled a doubt session for ${project.title}: ${topic}.`, stamp)
   return listDoubtSessions(faculty).find(item => item.id === sessionId)
 }
@@ -412,14 +486,29 @@ function addDoubtSessionNotification(sessionId, actor, event, message, createdAt
 
 const DOUBT_NOTIFICATION_QUERY = `SELECT n.id,n.session_id AS sessionId,n.actor_id AS actorId,n.event,n.message,n.created_at AS createdAt,n.read_at AS readAt,d.project_id AS projectId,d.scheduled_at AS scheduledAt,d.requested_scheduled_at AS requestedScheduledAt,d.change_request_status AS changeRequestStatus,d.topic,d.student_decision AS studentDecision,d.faculty_decision AS facultyDecision,p.student_id AS studentId,p.data AS projectData,s.data AS profileData,u.name AS actorName FROM doubt_session_notifications n JOIN doubt_sessions d ON d.id=n.session_id JOIN projects p ON p.id=d.project_id JOIN profiles s ON s.id=p.student_id JOIN users u ON u.id=n.actor_id`
 export function listDoubtSessionNotifications(user) {
-  return db.prepare(`${DOUBT_NOTIFICATION_QUERY} WHERE n.recipient_id=? ORDER BY n.created_at DESC`).all(user.id).map(row => ({ id: row.id, recipientId: user.id, actorId: row.actorId, sessionId: row.sessionId, projectId: row.projectId, projectTitle: JSON.parse(row.projectData).title, studentId: row.studentId, studentName: JSON.parse(row.profileData).name, scheduledAt: row.scheduledAt, requestedScheduledAt: row.requestedScheduledAt, changeRequestStatus: row.changeRequestStatus, topic: row.topic, studentDecision: row.studentDecision, facultyDecision: row.facultyDecision, actorName: row.actorName, event: row.event, message: row.message, createdAt: row.createdAt, readAt: row.readAt }))
+  const rows = db.prepare(`${DOUBT_NOTIFICATION_QUERY} WHERE n.recipient_id=? ORDER BY n.created_at DESC`).all(user.id)
+  const specializations = user.role === 'faculty' ? facultySpecializationSet(user.id) : null
+  const visible = specializations
+    ? rows.filter(row => domainMatchesSpecs(specializations, JSON.parse(row.projectData).domain))
+    : rows
+  return visible.map(row => ({ id: row.id, recipientId: user.id, actorId: row.actorId, sessionId: row.sessionId, projectId: row.projectId, projectTitle: JSON.parse(row.projectData).title, studentId: row.studentId, studentName: JSON.parse(row.profileData).name, scheduledAt: row.scheduledAt, requestedScheduledAt: row.requestedScheduledAt, changeRequestStatus: row.changeRequestStatus, topic: row.topic, studentDecision: row.studentDecision, facultyDecision: row.facultyDecision, actorName: row.actorName, event: row.event, message: row.message, createdAt: row.createdAt, readAt: row.readAt }))
 }
 export function markDoubtSessionNotificationRead(user, notificationId) {
+  const notice = db.prepare('SELECT n.recipient_id AS recipientId, p.data AS projectData FROM doubt_session_notifications n JOIN doubt_sessions d ON d.id=n.session_id JOIN projects p ON p.id=d.project_id WHERE n.id=?').get(notificationId)
+  if (!notice || notice.recipientId !== user.id) return false
+  if (user.role === 'faculty' && !canFacultyAccessDomain(user.id, JSON.parse(notice.projectData).domain)) return false
   const changed = db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE id=? AND recipient_id=? AND read_at IS NULL').run(now(), notificationId, user.id).changes
   return changed > 0 || Boolean(db.prepare('SELECT id FROM doubt_session_notifications WHERE id=? AND recipient_id=?').get(notificationId, user.id))
 }
 export function markAllDoubtSessionNotificationsRead(user) {
-  return db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE recipient_id=? AND read_at IS NULL').run(now(), user.id).changes
+  if (user.role !== 'faculty') return db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE recipient_id=? AND read_at IS NULL').run(now(), user.id).changes
+  const specializations = facultySpecializationSet(user.id)
+  const ids = db.prepare(`${DOUBT_NOTIFICATION_QUERY} WHERE n.recipient_id=?`).all(user.id)
+    .filter(row => domainMatchesSpecs(specializations, JSON.parse(row.projectData).domain))
+    .map(row => row.id)
+  let changed = 0
+  for (const noticeId of ids) changed += db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE id=? AND recipient_id=? AND read_at IS NULL').run(now(), noticeId, user.id).changes
+  return changed
 }
 
 export function requestDoubtSessionTimeChange(user, sessionId, requestedScheduledAt) {
@@ -440,6 +529,7 @@ export function respondToDoubtSessionTimeChange(user, sessionId, decision) {
   const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
   if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
   if (user.role !== 'faculty' || user.id !== row.facultyId) throw Object.assign(new Error('Only the assigned faculty member can respond to this time change.'), { status: 403 })
+  assertFacultyDomainAccess(user.id, JSON.parse(row.projectData).domain)
   if (row.changeRequestStatus !== 'pending' || !row.requestedScheduledAt) throw Object.assign(new Error('There is no pending time change request.'), { status: 409 })
   const accepted = decision === 'accepted'
   db.prepare("UPDATE doubt_sessions SET scheduled_at=CASE WHEN ? THEN requested_scheduled_at ELSE scheduled_at END,requested_scheduled_at=NULL,change_request_status='none',updated_at=? WHERE id=?").run(accepted ? 1 : 0, now(), sessionId)
@@ -456,6 +546,7 @@ export function decideDoubtSession(user, sessionId, decision) {
   if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
   const actor = user.role === 'faculty' ? row.facultyId === user.id ? 'faculty' : null : row.studentId && db.prepare('SELECT user_id FROM profiles WHERE id=?').get(row.studentId)?.user_id === user.id ? 'student' : null
   if (!actor) throw Object.assign(new Error('You cannot respond to this doubt session.'), { status: 403 })
+  if (actor === 'faculty') assertFacultyDomainAccess(user.id, JSON.parse(row.projectData).domain)
   const column = actor === 'faculty' ? 'faculty_decision' : 'student_decision'
   if (row[actor === 'faculty' ? 'facultyDecision' : 'studentDecision'] !== 'pending') throw Object.assign(new Error('Your response has already been recorded.'), { status: 409 })
   db.prepare(`UPDATE doubt_sessions SET ${column}=?,updated_at=?,requested_scheduled_at=CASE WHEN ?='rejected' THEN NULL ELSE requested_scheduled_at END,change_request_status=CASE WHEN ?='rejected' THEN 'none' ELSE change_request_status END WHERE id=?`).run(decision, now(), decision, decision, sessionId)
@@ -470,6 +561,7 @@ export function completeDoubtSession(user, sessionId) {
   const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
   if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
   if (user.role !== 'faculty' || row.facultyId !== user.id) throw Object.assign(new Error('Only the assigned faculty member can complete this session.'), { status: 403 })
+  assertFacultyDomainAccess(user.id, JSON.parse(row.projectData).domain)
   if (row.studentDecision !== 'accepted' || row.facultyDecision !== 'accepted') throw Object.assign(new Error('Both participants must accept before completing the session.'), { status: 409 })
   if (row.changeRequestStatus === 'pending') throw Object.assign(new Error('Resolve the pending time change request before completing this session.'), { status: 409 })
   db.prepare('UPDATE doubt_sessions SET completed_at=?,updated_at=? WHERE id=?').run(now(), now(), sessionId)

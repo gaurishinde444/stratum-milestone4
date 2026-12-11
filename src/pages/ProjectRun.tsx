@@ -440,7 +440,7 @@ function PipelinePanel({ run, onRetry, onDemo, retrying, onCancel, cancelling }:
   // A finished analysis collapses to one line so the blueprint is the first thing on the page.
   const [detailsOpen, setDetailsOpen] = useState(run.status !== 'completed')
   if (run.status === 'completed' && !detailsOpen) return (
-    <section className="pipeline-summary" aria-labelledby="pipeline-title">
+    <section className="pipeline-summary" aria-labelledby="pipeline-title"style={{ marginTop: '20px' }}>
       <span className="pipeline-summary-icon"><Check size={18} /></span>
       <div>
         <h2 id="pipeline-title">Analysis complete</h2>

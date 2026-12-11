@@ -71,9 +71,8 @@ describe('demo faculty accounts', { timeout: 20000 }, () => {
     await auth.signOut()
     const web = await auth.register({ name: 'Dr Web', email: 'web@example.test', password: 'Passw0rd!', role: 'faculty', facultyCode: DEMO_FACULTY_CODE, department: 'Computer Science and Engineering', specializations: ['web'], capacity: 1 })
     const mentors = Object.fromEntries((await api.listFacultyProjects()).map(view => [view.project.id, view.mentor?.name]))
-    // Waiting projects, oldest first: AI goes to Dr Ai, the first web project to Dr Web,
-    // and the second web project to Dr Ai because Dr Web is full (limit 1).
-    expect(mentors).toEqual({ prj_ai: 'Dr Ai', prj_web: 'Dr Web', prj_web2: 'Dr Ai' })
+    expect(mentors).toEqual({ prj_web: 'Dr Web', prj_web2: 'Dr Ai' })
+    await expect(api.getFacultyProject('prj_ai')).rejects.toMatchObject({ status: 403 })
     expect(await api.getFacultyMe()).toMatchObject({ id: web.id, load: 1, capacity: 1 })
 
     // Dr Ai hands the second web project to Dr Web; Dr Web cannot move a project that is not theirs.
@@ -159,5 +158,41 @@ describe('demo faculty accounts', { timeout: 20000 }, () => {
     await auth.signIn({ email: 'iyer@example.test', password: 'Passw0rd!' })
     await api.deleteFacultyNote('prj_demo', note.id)
     expect((await api.getFacultyProject('prj_demo'))?.notes).toEqual([])
+  })
+
+  it('restricts faculty to their specialization domains and flips visibility after a profile update', async () => {
+    const { auth, api, save, DEMO_FACULTY_CODE } = await load()
+    const student = await auth.register({ name: 'Maya Rao', email: 'maya@example.test', password: 'Passw0rd!' })
+    save(`profile:${student.id}`, { id: 'stu_demo', userId: student.id, name: 'Maya Rao', branch: 'Computer Science and Engineering', skills: [], weeklyHours: 6 })
+    save(`projects:${student.id}`, [
+      { id: 'prj_ai', studentId: 'stu_demo', title: 'AI tutor', description: 'A small project.', domain: 'ai_ml', durationWeeks: 4, createdAt: new Date(Date.now() - 120000).toISOString() },
+      { id: 'prj_web', studentId: 'stu_demo', title: 'Web portal', description: 'A small project.', domain: 'web', durationWeeks: 4, createdAt: new Date(Date.now() - 60000).toISOString() },
+    ])
+    await auth.signOut()
+    await auth.register({ name: 'Dr Ai', email: 'ai@example.test', password: 'Passw0rd!', role: 'faculty', facultyCode: DEMO_FACULTY_CODE, department: 'Computer Science and Engineering', specializations: ['ai_ml'] })
+    const ids = (list: Awaited<ReturnType<typeof api.listFacultyProjects>>) => list.map(view => view.project.id)
+    const domainError = { status: 403, message: expect.stringContaining('outside your registered specialization') }
+    expect(ids(await api.listFacultyProjects())).toEqual(['prj_ai'])
+    await expect(api.getFacultyProject('prj_web')).rejects.toMatchObject(domainError)
+    await expect(api.addFacultyNote('prj_web', 'Hello')).rejects.toMatchObject(domainError)
+    await expect(api.createDoubtSession('prj_web', 'Help', new Date(Date.now() + 3600000).toISOString())).rejects.toMatchObject(domainError)
+    const session = await api.createDoubtSession('prj_ai', 'Help', new Date(Date.now() + 3600000).toISOString())
+    expect(session.projectId).toBe('prj_ai')
+
+    const updated = await api.updateFacultyMe({ name: 'Dr Web Aims', department: 'Computer Science and Engineering', specializations: ['web'], capacity: 10 })
+    expect(updated).toMatchObject({ name: 'Dr Web Aims', specializations: ['web'] })
+    expect(ids(await api.listFacultyProjects())).toEqual(['prj_web'])
+    expect((await api.listDoubtSessions()).some(item => item.id === session.id)).toBe(false)
+    await expect(api.decideDoubtSession(session.id, 'accepted')).rejects.toMatchObject(domainError)
+    await expect(api.createDoubtSession('prj_ai', 'Help again', new Date(Date.now() + 7200000).toISOString())).rejects.toMatchObject(domainError)
+
+    await auth.signOut()
+    await auth.signIn({ email: 'ai@example.test', password: 'Passw0rd!' })
+    expect(await api.getFacultyMe()).toMatchObject({ name: 'Dr Web Aims', specializations: ['web'] })
+    expect(ids(await api.listFacultyProjects())).toEqual(['prj_web'])
+    expect((await api.createDoubtSession('prj_web', 'Help', new Date(Date.now() + 10800000).toISOString())).projectId).toBe('prj_web')
+
+    await api.updateFacultyMe({ department: 'Computer Science and Engineering', specializations: ['ai_ml', 'web'], capacity: 10 })
+    expect(ids(await api.listFacultyProjects())).toEqual(['prj_web', 'prj_ai'])
   })
 })

@@ -1186,6 +1186,7 @@ const server = createServer(async (request, response) => {
       }
     }
   } catch(error) {
+    console.error('Backend error:', error);
     if(error instanceof z.ZodError) { sendJson(request, response,422,{message:error.issues.map(issue=>`${issue.path.join('.')}: ${issue.message}`).join('; ')}); return }
     sendJson(request, response,error.status??500,{message:error.message??'Server error.'}); return
   }
